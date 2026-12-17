@@ -1,0 +1,140 @@
+//@version=6
+strategy("4-Indicator Pullback Strategy (Swing VWAP + EMA Ribbon + RSI + Snake Cipher)", shorttitle = "4-Ind Pullback", overlay = true,
+     initial_capital = 100000, default_qty_type = strategy.percent_of_equity, default_qty_value = 100,
+     commission_type = strategy.commission.percent, commission_value = 0.1, slippage = 2,
+     process_orders_on_close = true, pyramiding = 0, max_bars_back = 5000)
+
+// Defaults reproduce the TextToQuant test (SOLUSDT 4h, Dec 2024 - Dec 2026: 24 trades, about -18.8%).
+// The switches below are the alternatives that were checked; none of them beat the defaults.
+
+// ＩＮＰＵＴＳ ――――――――――――――――――――――――――――――――――――――――――――――――{
+grpT = "Trend filter"
+swingLen  = input.int(50, "Swing VWAP length", minval = 2, group = grpT)
+emaFastL  = input.int(20, "Ribbon fast EMA", minval = 1, group = grpT)
+emaSlowL  = input.int(55, "Ribbon slow EMA", minval = 1, group = grpT)
+useRegime = input.bool(false, "Only trade above the daily 200 EMA", group = grpT)
+
+grpE = "Entry"
+n1        = input.int(10, "WaveTrend channel length", minval = 1, group = grpE)
+n2        = input.int(21, "WaveTrend average length", minval = 1, group = grpE)
+pbMode    = input.string("wt1 below 0 at the cross", "Pullback rule", options = ["wt1 below 0 at the cross", "wt1 below 0 within last N bars"], group = grpE)
+pbLook    = input.int(10, "N bars (second pullback rule)", minval = 1, group = grpE)
+rsiLen    = input.int(14, "RSI length", minval = 1, group = grpE)
+rsiMax    = input.float(70, "Skip entries when RSI is above", group = grpE)
+cooldown  = input.int(1, "Bars to wait after an exit", minval = 1, group = grpE)
+
+grpX = "Exit"
+exitMode  = input.string("Close below slow EMA + fixed stop", "Exit style", options = ["Close below slow EMA + fixed stop", "ATR trailing stop"], group = grpX)
+stopPct   = input.float(8.0, "Fixed stop %", minval = 0.1, step = 0.5, group = grpX)
+atrLen    = input.int(14, "ATR length", minval = 1, group = grpX)
+atrInit   = input.float(2.5, "ATR initial stop (x ATR)", minval = 0.1, step = 0.1, group = grpX)
+atrTrail  = input.float(3.0, "ATR trailing stop (x ATR below highest close)", minval = 0.1, step = 0.1, group = grpX)
+useOBExit = input.bool(true, "Exit on Snake red dot while overbought", group = grpX)
+obLevel   = input.int(53, "Overbought level", group = grpX)
+
+grpD = "Test window"
+startT    = input.time(timestamp("2024-12-17T00:00:00Z"), "Start", group = grpD)
+endT      = input.time(timestamp("2099-01-01T00:00:00Z"), "End", group = grpD)
+// }
+
+// ＩＮＤＩＣＡＴＯＲＳ ――――――――――――――――――――――――――――――――――――――――{
+// 1) Swing Anchored VWAP
+var int   dir = 0
+var float hPV = na
+var float hV  = na
+var float lPV = na
+var float lV  = na
+vol = nz(volume)
+hh = ta.highest(swingLen)
+ll = ta.lowest(swingLen)
+if high[1] == hh[1] and high < hh
+    hPV := high[1] * vol[1]
+    hV  := vol[1]
+hPV += high * vol
+hV  += vol
+if low[1] == ll[1] and low > ll
+    lPV := low[1] * vol[1]
+    lV  := vol[1]
+lPV += low * vol
+lV  += vol
+hVwap = hV > 0 ? hPV / hV : na
+lVwap = lV > 0 ? lPV / lV : na
+if high == hh
+    dir := 1
+if low == ll
+    dir := -1
+activeVwap = dir == 1 ? lVwap : dir == -1 ? hVwap : na
+
+// 2) EMA Ribbon (fast and slow ends)
+emaFast = ta.ema(close, emaFastL)
+emaSlow = ta.ema(close, emaSlowL)
+
+// 3) RSI
+rsi = ta.rsi(close, rsiLen)
+
+// 4) Snake Cipher / WaveTrend
+ap  = hlc3
+esa = ta.ema(ap, n1)
+d   = ta.ema(math.abs(ap - esa), n1)
+ci  = (ap - esa) / (0.015 * d)
+wt1 = ta.ema(ci, n2)
+wt2 = ta.sma(wt1, 4)
+greenDot = ta.crossover(wt1, wt2)
+redDot   = ta.crossunder(wt1, wt2)
+
+crossBelowSlow = ta.crossunder(close, emaSlow)
+atr = ta.atr(atrLen)
+// Daily 200 EMA of the last COMPLETED day (no lookahead / repainting)
+d200 = request.security(syminfo.tickerid, "D", ta.ema(close, 200)[1], lookahead = barmerge.lookahead_on)
+// }
+
+// ＬＯＧＩＣ ――――――――――――――――――――――――――――――――――――――――――――――――{
+inWindow = time >= startT and time <= endT
+trendUp  = emaFast > emaSlow and close > emaSlow and close > activeVwap
+regimeOK = not useRegime or close > d200
+wtLow    = ta.lowest(wt1, pbLook)
+pullback = pbMode == "wt1 below 0 at the cross" ? wt1 < 0 : wtLow < 0
+
+var int lastExitBar = -100000
+if strategy.closedtrades > strategy.closedtrades[1]
+    lastExitBar := bar_index
+cooledDown = bar_index - lastExitBar >= cooldown
+
+flat = strategy.position_size == 0
+longSignal = inWindow and flat and cooledDown and trendUp and regimeOK and greenDot and pullback and rsi < rsiMax
+
+useATR = exitMode == "ATR trailing stop"
+var float stopLvl = na
+var float hiClose = na
+
+if longSignal
+    strategy.entry("Long", strategy.long)
+    stopLvl := useATR ? close - atrInit * atr : close * (1 - stopPct / 100)
+    hiClose := close
+else if not flat and useATR
+    hiClose := math.max(hiClose, close)
+    stopLvl := math.max(stopLvl, hiClose - atrTrail * atr)   // only ratchets up
+
+if longSignal or not flat
+    strategy.exit("Stop", "Long", stop = stopLvl)
+
+if not flat
+    if useOBExit and redDot and wt1 > obLevel
+        strategy.close("Long", comment = "Overbought")
+    else if not useATR and crossBelowSlow
+        strategy.close("Long", comment = "Below slow EMA")
+    else if not inWindow
+        strategy.close("Long", comment = "Window end")
+
+if flat and not longSignal
+    stopLvl := na
+// }
+
+// ＰＬＯＴＳ ――――――――――――――――――――――――――――――――――――――――――――――――{
+plot(emaFast, "EMA fast", color.new(#f5eb5d, 0))
+plot(emaSlow, "EMA slow", color.new(#aa2707, 0))
+plot(activeVwap, "Active swing VWAP", dir == 1 ? color.lime : color.blue, 2)
+plot(useRegime ? d200 : na, "Daily 200 EMA", color.new(color.gray, 0), 2)
+plot(stopLvl, "Stop", color.new(color.red, 0), 1, plot.style_linebr)
+plotshape(longSignal, "Buy", shape.triangleup, location.belowbar, color.lime, size = size.small)
+// }
